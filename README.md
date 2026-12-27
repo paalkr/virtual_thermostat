@@ -25,7 +25,9 @@ Some hardware thermostats (e.g., Z-Wave Heatit) don't support preset/profile mod
 3. Switch to another preset - its saved temperature is applied
 4. Switch back - the previously saved temperature is restored
 
-Each preset remembers its own temperature independently.
+Each preset remembers its own temperature independently. A change is remembered for the active preset, whether you make it in Home Assistant or on the physical thermostat.
+
+Battery thermostats take a new setpoint first when they wake up. Until then the virtual thermostat ignores reports of the old setpoint and shows the new one in the `pending_temperature` attribute.
 
 ## Installation
 

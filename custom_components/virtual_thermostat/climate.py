@@ -45,6 +45,13 @@ CONF_AC_MODE = "ac_mode"
 CONF_INITIAL_HVAC_MODE = "initial_hvac_mode"
 CONF_PRECISION = "precision"
 
+# State attributes that survive a restart while a setpoint is on its way
+ATTR_PENDING_TEMP = "pending_temperature"
+ATTR_STALE_TEMPS = "stale_temperatures"
+
+# Setpoints closer than this are the same one, some devices round
+SETPOINT_TOLERANCE = 0.5
+
 SUPPORT_FLAGS = (
     ClimateEntityFeature.TARGET_TEMPERATURE
     | ClimateEntityFeature.PRESET_MODE
@@ -130,6 +137,11 @@ class VirtualThermostat(ClimateEntity, RestoreEntity):
         self._preset_mode = PRESET_HOME
         self._attributes = {}
         self._syncing_to_physical = False
+        # Setpoint sent to the physical thermostat that it has not reported yet,
+        # and the older setpoints it may still report until it has. A battery
+        # device reports its old setpoint when it wakes, before it gets the new.
+        self._pending_temp = None
+        self._stale_temps = []
 
     async def async_added_to_hass(self):
         """Run when entity about to be added."""
@@ -183,6 +195,10 @@ class VirtualThermostat(ClimateEntity, RestoreEntity):
                 if saved_temp is not None:
                     self._attributes[preset + "_temp"] = saved_temp
 
+            # Restore a setpoint the physical thermostat had not taken yet
+            self._pending_temp = old_state.attributes.get(ATTR_PENDING_TEMP)
+            self._stale_temps = list(old_state.attributes.get(ATTR_STALE_TEMPS) or [])
+
         # Sync FROM physical thermostat (it's the source of truth after restart)
         thermostat_state = self.hass.states.get(self.thermostat_entity_id)
         if thermostat_state and thermostat_state.state not in (
@@ -200,9 +216,10 @@ class VirtualThermostat(ClimateEntity, RestoreEntity):
             # Sync target temperature from physical thermostat
             phys_temp = thermostat_state.attributes.get(ATTR_TEMPERATURE)
             if phys_temp is not None:
-                self._target_temp = float(phys_temp)
-                if self._preset_mode in self.preset_modes:
-                    self._attributes[self._preset_mode + "_temp"] = self._target_temp
+                if self._is_stale_report(float(phys_temp)):
+                    self._target_temp = float(self._pending_temp)
+                else:
+                    self._use_physical_temperature(float(phys_temp))
         else:
             # Physical thermostat not available yet, fall back to restored/default state
             if self._target_temp is None:
@@ -238,7 +255,13 @@ class VirtualThermostat(ClimateEntity, RestoreEntity):
     @property
     def extra_state_attributes(self):
         """Return the state attributes."""
-        return self._attributes
+        if self._pending_temp is None:
+            return self._attributes
+        return {
+            **self._attributes,
+            ATTR_PENDING_TEMP: self._pending_temp,
+            ATTR_STALE_TEMPS: self._stale_temps,
+        }
 
     @property
     def unique_id(self):
@@ -371,12 +394,45 @@ class VirtualThermostat(ClimateEntity, RestoreEntity):
 
         # Sync target temperature from physical thermostat
         new_temperature = new_state.attributes.get(ATTR_TEMPERATURE)
-        if new_temperature is not None:
-            self._target_temp = float(new_temperature)
-            if self._preset_mode in self.preset_modes:
-                self._attributes[self._preset_mode + "_temp"] = self._target_temp
+        if new_temperature is not None and not self._is_stale_report(
+            float(new_temperature)
+        ):
+            self._use_physical_temperature(float(new_temperature))
 
         self.async_write_ha_state()
+
+    def _is_stale_report(self, temperature):
+        """Return True for an old setpoint reported while a new one is pending."""
+        if self._pending_temp is None:
+            return False
+        if abs(temperature - self._pending_temp) < SETPOINT_TOLERANCE:
+            return False
+        return temperature in self._stale_temps
+
+    def _use_physical_temperature(self, temperature):
+        """Follow a setpoint set on the physical thermostat, and remember it."""
+        self._pending_temp = None
+        self._stale_temps = []
+        self._target_temp = temperature
+        if self._preset_mode in self.preset_modes:
+            self._attributes[self._preset_mode + "_temp"] = temperature
+
+    def _set_pending(self):
+        """Note that the physical thermostat has yet to take the new setpoint."""
+        state = self.hass.states.get(self.thermostat_entity_id)
+        current = state.attributes.get(ATTR_TEMPERATURE) if state else None
+        stale = list(self._stale_temps)
+        if self._pending_temp is not None:
+            stale.append(self._pending_temp)
+        if current is not None:
+            stale.append(float(current))
+            if (
+                self._pending_temp is None
+                and abs(float(current) - self._target_temp) < SETPOINT_TOLERANCE
+            ):
+                return  # It has this setpoint already
+        self._pending_temp = float(self._target_temp)
+        self._stale_temps = sorted({t for t in stale if t != self._pending_temp})
 
     @callback
     def _async_update_temp(self, state):
@@ -415,6 +471,7 @@ class VirtualThermostat(ClimateEntity, RestoreEntity):
 
     async def _async_copy_temperature(self):
         """Copy temperature to physical thermostat entity."""
+        self._set_pending()
         self._syncing_to_physical = True
         try:
             data = {

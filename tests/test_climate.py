@@ -863,3 +863,135 @@ async def test_min_max_temp_override(hass: HomeAssistant):
     state = hass.states.get(entity_id)
     assert state.attributes.get("min_temp") == 10
     assert state.attributes.get("max_temp") == 30
+
+
+# ============================================================
+# Group: Setpoints on their way to a slow (battery) thermostat
+# ============================================================
+
+SLOW = "climate.test_thermostat"
+
+
+async def _set(hass, service, **data):
+    await hass.services.async_call(
+        CLIMATE_DOMAIN, service, {ATTR_ENTITY_ID: SLOW, **data}, blocking=True
+    )
+    await hass.async_block_till_done()
+
+
+async def _report(hass, temperature, **attrs):
+    """The physical thermostat reports a setpoint."""
+    hass.states.async_set(
+        PHYSICAL_THERMOSTAT, HVACMode.HEAT, {ATTR_TEMPERATURE: temperature, **attrs}
+    )
+    await hass.async_block_till_done()
+
+
+async def _home_22_away_16(hass):
+    """HOME is 22 on both sides, then AWAY is set to 16 and not taken yet."""
+    await _setup_component(hass, _full_config())
+    await _report(hass, 22)
+    await _set(hass, "set_preset_mode", **{ATTR_PRESET_MODE: PRESET_AWAY})
+    await _set(hass, "set_temperature", **{ATTR_TEMPERATURE: 16})
+
+
+async def test_stale_report_does_not_overwrite_away(hass: HomeAssistant):
+    """The old setpoint reported on wake-up is ignored until the new one is in."""
+    await _home_22_away_16(hass)
+    await _report(hass, 22, wake=1)
+    attrs = hass.states.get(SLOW).attributes
+    assert attrs[ATTR_TEMPERATURE] == 16
+    assert attrs["away_temp"] == 16
+    assert attrs["pending_temperature"] == 16
+
+    await _report(hass, 16)
+    attrs = hass.states.get(SLOW).attributes
+    assert attrs["away_temp"] == 16
+    assert "pending_temperature" not in attrs
+
+
+async def test_stale_report_does_not_overwrite_home(hass: HomeAssistant):
+    """Back to HOME: a late report of the AWAY setpoint leaves HOME alone."""
+    await _home_22_away_16(hass)
+    await _report(hass, 16)
+    await _set(hass, "set_preset_mode", **{ATTR_PRESET_MODE: PRESET_HOME})
+    await _report(hass, 16, wake=1)
+    attrs = hass.states.get(SLOW).attributes
+    assert attrs[ATTR_TEMPERATURE] == 22
+    assert attrs["home_temp"] == 22
+
+
+async def test_quick_changes_ignore_the_one_in_between(hass: HomeAssistant):
+    """HOME again before the device woke: 16 may be reported on the way to 22."""
+    await _home_22_away_16(hass)
+    await _set(hass, "set_preset_mode", **{ATTR_PRESET_MODE: PRESET_HOME})
+    await _report(hass, 16)
+    assert hass.states.get(SLOW).attributes["home_temp"] == 22
+    await _report(hass, 22)
+    attrs = hass.states.get(SLOW).attributes
+    assert attrs[ATTR_TEMPERATURE] == 22
+    assert "pending_temperature" not in attrs
+
+
+async def test_wall_change_in_away_is_remembered(hass: HomeAssistant):
+    """Turned up on the wall in AWAY after it took 16: AWAY becomes 20."""
+    await _home_22_away_16(hass)
+    await _report(hass, 16)
+    await _report(hass, 20)
+    attrs = hass.states.get(SLOW).attributes
+    assert attrs[ATTR_TEMPERATURE] == 20
+    assert attrs["away_temp"] == 20
+    assert attrs["home_temp"] == 22
+
+
+async def test_wall_change_while_pending_is_remembered(hass: HomeAssistant):
+    """A setpoint that is neither the old nor the new one is a real change."""
+    await _home_22_away_16(hass)
+    await _report(hass, 19)
+    attrs = hass.states.get(SLOW).attributes
+    assert attrs["away_temp"] == 19
+    assert "pending_temperature" not in attrs
+
+
+async def test_change_in_ha_is_remembered_in_every_preset(hass: HomeAssistant):
+    """Each preset keeps the temperature set in Home Assistant."""
+    await _setup_component(hass, _full_config())
+    for preset, temp in ((PRESET_AWAY, 15), (PRESET_ECO, 19), (PRESET_HOME, 23)):
+        await _set(hass, "set_preset_mode", **{ATTR_PRESET_MODE: preset})
+        await _set(hass, "set_temperature", **{ATTR_TEMPERATURE: temp})
+    attrs = hass.states.get(SLOW).attributes
+    assert (attrs["away_temp"], attrs["eco_temp"], attrs["home_temp"]) == (15, 19, 23)
+
+
+async def test_wall_change_in_home_is_remembered(hass: HomeAssistant):
+    """Turned up on the wall in HOME: HOME follows, as before."""
+    await _setup_component(hass, _full_config())
+    await _report(hass, 24)
+    assert hass.states.get(SLOW).attributes["home_temp"] == 24
+
+
+async def test_restart_while_pending_keeps_presets(hass: HomeAssistant):
+    """A restart before the device woke does not store the old setpoint."""
+    mock_restore_cache(
+        hass,
+        [
+            State(
+                SLOW,
+                HVACMode.HEAT,
+                {
+                    ATTR_PRESET_MODE: PRESET_HOME,
+                    ATTR_TEMPERATURE: 22,
+                    "home_temp": 22,
+                    "away_temp": 16,
+                    "pending_temperature": 22,
+                    "stale_temperatures": [16.0],
+                },
+            )
+        ],
+    )
+    hass.states.async_set(PHYSICAL_THERMOSTAT, HVACMode.HEAT, {ATTR_TEMPERATURE: 16})
+    assert await async_setup_component(hass, CLIMATE_DOMAIN, _full_config())
+    await hass.async_block_till_done()
+    attrs = hass.states.get(SLOW).attributes
+    assert attrs[ATTR_TEMPERATURE] == 22
+    assert attrs["home_temp"] == 22
